@@ -101,7 +101,7 @@ Hapus file *Q-Table* lama jika ingin melatih dari nol, lalu jalankan proses *tra
 ```
 rm -f ~/q_table_tb3.json
 source /opt/ros/jazzy/setup.bash
-python3 ~/turtlebot3_ws/src/qlearning.py --ros-args -p mode:=train -p episodes:=30 -p goal_x:=1.2 -p goal_y:=0.0
+python3 ~/turtlebot3_ws/src/turtlebot3_qlearning.py --ros-args -p mode:=train -p episodes:=30 -p goal_x:=1.2 -p goal_y:=0.0
 
 ```
 
