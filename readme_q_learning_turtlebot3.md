@@ -113,7 +113,7 @@ Setelah *training* selesai, uji performa navigasi robot menggunakan *Q-Table* ya
 
 ```
 source /opt/ros/jazzy/setup.bash
-python3 ~/turtlebot3_ws/src/qlearning.py --ros-args -p mode:=test -p episodes:=5 -p goal_x:=1.2 -p goal_y:=0.0
+python3 ~/turtlebot3_ws/src/turtlebot3_qlearning.py --ros-args -p mode:=test -p episodes:=5 -p goal_x:=1.2 -p goal_y:=0.0
 
 ```
 
