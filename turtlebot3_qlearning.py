@@ -9,278 +9,230 @@ import time
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
-from geometry_msgs.msg import PoseStamped, Twist, TwistStamped
+from geometry_msgs.msg import PoseStamped, TwistStamped
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import LaserScan
 
 
-class TurtleBot3QLearning(Node):
+class QLearningRobot(Node):
     def __init__(self):
-        super().__init__('turtlebot3_qlearning')
+        super().__init__('qlearning_robot')
 
-        # Parameter Q-Learning
-        self.declare_parameter('mode', 'train')        # 'train' atau 'test'
+        self.declare_parameter('mode', 'train')
         self.declare_parameter('episodes', 30)
-        self.declare_parameter('alpha', 0.2)           # Learning rate
-        self.declare_parameter('gamma', 0.95)          # Discount factor
-        self.declare_parameter('epsilon', 0.9)         # Eksplorasi awal
-        self.declare_parameter('goal_x', 1.2)          # Jarak target relatif dari posisi awal (m)
+        self.declare_parameter('goal_x', 1.2)
         self.declare_parameter('goal_y', 0.0)
 
         self.mode = self.get_parameter('mode').value
-        self.max_episodes = self.get_parameter('episodes').value
-        self.alpha = self.get_parameter('alpha').value
-        self.gamma = self.get_parameter('gamma').value
-        self.epsilon = self.get_parameter('epsilon').value if self.mode == 'train' else 0.05
-        self.rel_goal = (self.get_parameter('goal_x').value, self.get_parameter('goal_y').value)
+        self.max_ep = self.get_parameter('episodes').value
+        self.target = (self.get_parameter('goal_x').value, self.get_parameter('goal_y').value)
 
-        # 3 Aksi diskrit: Maju, Belok Kiri, Belok Kanan
-        self.actions = [
-            (0.18, 0.0),    # Action 0: Maju lurus
-            (0.08, 1.0),    # Action 1: Belok kiri
-            (0.08, -1.0),   # Action 2: Belok kanan
+        # Hyperparameter Q-Learning
+        self.alpha = 0.2
+        self.gamma = 0.95
+        self.epsilon = 0.9 if self.mode == 'train' else 0.05
+
+        # 3 aksi: maju, belok kiri, belok kanan
+        self.aksi = [
+            (0.18, 0.0),
+            (0.0, 1.1),
+            (0.0, -1.1),
         ]
 
-        self.q_file = os.path.expanduser('~/q_table_turtlebot3.json')
-        self.q_table = self.load_q_table()
+        self.file_q = os.path.expanduser('~/q_table_tb3.json')
+        self.q_table = {}
+        if os.path.exists(self.file_q):
+            with open(self.file_q, 'r') as f:
+                self.q_table = json.load(f)
 
-        self.raw_pose = None
-        self.ep_origin = None     # Titik awal episode agar tiap episode mulai dari (0, 0)
-        self.scan_sectors = None
-        self.min_front_dist = 10.0
+        self.pose = None
+        self.titik_awal = None
+        self.lidar_state = None
+        self.jarak_depan = 10.0
 
-        self.episode = 1
-        self.step_count = 0
+        self.ep = 1
+        self.step = 0
         self.total_reward = 0.0
-        self.prev_dist_to_goal = None
+        self.jarak_sebelumnya = None
 
-        self.create_subscription(Odometry, '/odom', self.odom_cb, qos_profile_sensor_data)
-        self.create_subscription(LaserScan, '/scan', self.scan_cb, qos_profile_sensor_data)
-        self.create_subscription(PoseStamped, '/goal_pose', self.goal_cb, 10)
+        self.create_subscription(Odometry, '/odom', self.cb_odom, qos_profile_sensor_data)
+        self.create_subscription(LaserScan, '/scan', self.cb_scan, qos_profile_sensor_data)
+        self.create_subscription(PoseStamped, '/goal_pose', self.cb_goal, 10)
+        self.cmd_pub = self.create_publisher(TwistStamped, '/cmd_vel', 10)
 
-        self.pub_stamped = self.create_publisher(TwistStamped, '/cmd_vel', 10)
-        self.cmd_mode = None  # Dideteksi otomatis saat subscriber /cmd_vel terbaca
+        self.timer = self.create_timer(0.15, self.loop_utama)
+        self.get_logger().info(f'Node Q-Learning aktif (mode={self.mode}, target={self.target})')
 
-        self.timer = self.create_timer(0.15, self.step_loop)
-        self.get_logger().info(
-            f'Q-Learning siap | Mode: {self.mode.upper()} | Target relatif: {self.rel_goal}'
-        )
-
-    def load_q_table(self):
-        if os.path.exists(self.q_file):
-            with open(self.q_file, 'r') as f:
-                return json.load(f)
-        return {}
-
-    def save_q_table(self):
-        with open(self.q_file, 'w') as f:
-            json.dump(self.q_table, f, indent=2)
-
-    def get_q_values(self, state):
-        key = str(state)
-        if key not in self.q_table:
-            self.q_table[key] = [0.0, 0.0, 0.0]
-        return self.q_table[key]
-
-    def odom_cb(self, msg):
+    def cb_odom(self, msg):
         x = msg.pose.pose.position.x
         y = msg.pose.pose.position.y
         q = msg.pose.pose.orientation
         yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
-        self.raw_pose = (x, y, yaw)
-        if self.ep_origin is None:
-            self.ep_origin = (x, y)
+        self.pose = (x, y, yaw)
+        if self.titik_awal is None:
+            self.titik_awal = (x, y)
 
-    def scan_cb(self, msg):
+    def cb_scan(self, msg):
         n = len(msg.ranges)
         if n == 0:
             return
 
-        def sector_min(deg_start, deg_end):
-            vals = []
-            for deg in range(deg_start, deg_end + 1):
-                idx = int((math.radians(deg) - msg.angle_min) / msg.angle_increment) % n
-                r = msg.ranges[idx]
-                if msg.range_min < r < msg.range_max:
-                    vals.append(r)
-            return min(vals) if vals else msg.range_max
+        kiri, depan, kanan = [], [], []
+        for deg in range(-65, 66):
+            idx = int((math.radians(deg) - msg.angle_min) / msg.angle_increment) % n
+            r = msg.ranges[idx]
+            if msg.range_min < r < msg.range_max:
+                if deg > 20:
+                    kiri.append(r)
+                elif deg < -20:
+                    kanan.append(r)
+                else:
+                    depan.append(r)
 
-        d_front = sector_min(-20, 20)
-        d_left = sector_min(21, 65)
-        d_right = sector_min(-65, -21)
-        self.min_front_dist = min(d_front, d_left, d_right)
+        d_kiri = min(kiri) if kiri else msg.range_max
+        d_depan = min(depan) if depan else msg.range_max
+        d_kanan = min(kanan) if kanan else msg.range_max
+        self.jarak_depan = min(d_kiri, d_depan, d_kanan)
 
-        def quantize_dist(d):
-            if d < 0.35:
-                return 0  # Bahaya
-            elif d < 0.70:
-                return 1  # Waspada
-            return 2      # Aman
+        s_kiri = 0 if d_kiri < 0.42 else (1 if d_kiri < 0.75 else 2)
+        s_depan = 0 if d_depan < 0.42 else (1 if d_depan < 0.75 else 2)
+        s_kanan = 0 if d_kanan < 0.42 else (1 if d_kanan < 0.75 else 2)
+        self.lidar_state = (s_kiri, s_depan, s_kanan)
 
-        self.scan_sectors = (quantize_dist(d_left), quantize_dist(d_front), quantize_dist(d_right))
-
-    def goal_cb(self, msg):
-        if self.raw_pose is not None:
-            self.ep_origin = (self.raw_pose[0], self.raw_pose[1])
-            self.rel_goal = (
-                msg.pose.position.x - self.ep_origin[0],
-                msg.pose.position.y - self.ep_origin[1],
+    def cb_goal(self, msg):
+        if self.pose is not None:
+            self.titik_awal = (self.pose[0], self.pose[1])
+            self.target = (
+                msg.pose.position.x - self.titik_awal[0],
+                msg.pose.position.y - self.titik_awal[1],
             )
-            self.prev_dist_to_goal = None
-            self.get_logger().info(f'Goal baru dari RViz2: ({msg.pose.position.x:.2f}, {msg.pose.position.y:.2f})')
+            self.jarak_sebelumnya = None
+            self.get_logger().info(f'Target baru: {self.target}')
 
-    def get_local_pose_and_goal(self):
-        rx = self.raw_pose[0] - self.ep_origin[0]
-        ry = self.raw_pose[1] - self.ep_origin[1]
-        rtheta = self.raw_pose[2]
-        return (rx, ry, rtheta), self.rel_goal
+    def baca_state(self):
+        rx = self.pose[0] - self.titik_awal[0]
+        ry = self.pose[1] - self.titik_awal[1]
+        rtheta = self.pose[2]
 
-    def get_state(self):
-        (rx, ry, rtheta), (gx, gy) = self.get_local_pose_and_goal()
-        angle_to_goal = math.atan2(gy - ry, gx - rx)
-        err_angle = math.atan2(math.sin(angle_to_goal - rtheta), math.cos(angle_to_goal - rtheta))
+        sudut_goal = math.atan2(self.target[1] - ry, self.target[0] - rx)
+        selisih = math.atan2(math.sin(sudut_goal - rtheta), math.cos(sudut_goal - rtheta))
 
-        if err_angle > 0.35:
-            goal_dir = 0   # Goal di kiri
-        elif err_angle < -0.35:
-            goal_dir = 2   # Goal di kanan
+        if selisih > 0.35:
+            arah = 0  # kiri
+        elif selisih < -0.35:
+            arah = 2  # kanan
         else:
-            goal_dir = 1   # Goal di depan
+            arah = 1  # depan
 
-        return (*self.scan_sectors, goal_dir)
+        return (*self.lidar_state, arah)
 
-    def choose_action(self, state):
+    def ambil_q(self, state):
+        k = str(state)
+        if k not in self.q_table:
+            self.q_table[k] = [0.0, 0.0, 0.0]
+        return self.q_table[k]
+
+    def pilih_aksi(self, state):
         if random.random() < self.epsilon:
-            return random.randint(0, len(self.actions) - 1)
-        q_vals = self.get_q_values(state)
-        max_q = max(q_vals)
-        best = [i for i, q in enumerate(q_vals) if q == max_q]
-        return random.choice(best)
+            return random.randint(0, 2)
+        q = self.ambil_q(state)
+        return q.index(max(q))
 
-    def send_vel(self, v, omega):
-        if self.cmd_mode is None:
-            subs = self.get_subscriptions_info_by_topic('/cmd_vel')
-            for s in subs:
-                if 'TwistStamped' in s.topic_type:
-                    self.cmd_mode = 'stamped'
-                    break
-                elif 'Twist' in s.topic_type:
-                    self.cmd_mode = 'twist'
-                    break
+    def kirim_kecepatan(self, v, w):
+        msg = TwistStamped()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = 'base_link'
+        msg.twist.linear.x = float(v)
+        msg.twist.angular.z = float(w)
+        self.cmd_pub.publish(msg)
 
-        if self.cmd_mode == 'twist':
-            msg = Twist()
-            msg.linear.x = float(v)
-            msg.angular.z = float(omega)
-            self.pub_twist.publish(msg)
-        else:
-            msg = TwistStamped()
-            msg.header.stamp = self.get_clock().now().to_msg()
-            msg.header.frame_id = 'base_link'
-            msg.twist.linear.x = float(v)
-            msg.twist.angular.z = float(omega)
-            self.pub_stamped.publish(msg)
-
-    def reset_episode(self):
-        self.send_vel(0.0, 0.0)
-        # Kembalikan model robot di Gazebo ke posisi spawn (-2.0, -0.5)
-        for model_name in ('burger', 'turtlebot3_burger'):
-            req = (
-                f'name: "{model_name}", '
-                f'position: {{x: -2.0, y: -0.5, z: 0.01}}, '
-                f'orientation: {{x: 0.0, y: 0.0, z: 0.0, w: 1.0}}'
-            )
-            subprocess.run(
-                [
-                    'gz', 'service', '-s', '/world/default/set_pose',
-                    '--reqtype', 'gz.msgs.Pose',
-                    '--reptype', 'gz.msgs.Boolean',
-                    '--timeout', '500',
-                    '--req', req,
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+    def reset_posisi(self):
+        self.kirim_kecepatan(0.0, 0.0)
+        cmd = (
+         'gz service -s /world/default/set_pose '
+         '--reqtype gz.msgs.Pose --reptype gz.msgs.Boolean --timeout 500 '
+         '--req \'name: "burger", position: {x: -2.0, y: -0.5, z: 0.01}, '
+         'orientation: {x: 0.0, y: 0.0, z: 0.0, w: 1.0}\''
+        )
+        subprocess.run(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(0.35)
-        # Set ulang titik nol episode berdasarkan pembacaan /odom terbaru
-        if self.raw_pose is not None:
-            self.ep_origin = (self.raw_pose[0], self.raw_pose[1])
+        if self.pose is not None:
+            self.titik_awal = (self.pose[0], self.pose[1])
 
-    def step_loop(self):
-        if self.raw_pose is None or self.scan_sectors is None:
+    def loop_utama(self):
+        if self.pose is None or self.lidar_state is None:
             return
 
-        if self.episode > self.max_episodes:
-            self.send_vel(0.0, 0.0)
-            self.get_logger().info('Training selesai! Q-Table tersimpan di ~/q_table_turtlebot3.json', once=True)
+        if self.ep > self.max_ep:
+            self.kirim_kecepatan(0.0, 0.0)
+            self.get_logger().info('Selesai.', once=True)
             return
 
-        state = self.get_state()
-        action = self.choose_action(state)
-        v, omega = self.actions[action]
-        self.send_vel(v, omega)
+        state = self.baca_state()
+        idx_aksi = self.pilih_aksi(state)
+        v, w = self.aksi[idx_aksi]
+        self.kirim_kecepatan(v, w)
 
         time.sleep(0.12)
-        next_state = self.get_state()
+        next_state = self.baca_state()
 
-        (rx, ry, _), (gx, gy) = self.get_local_pose_and_goal()
-        dist_to_goal = math.hypot(gx - rx, gy - ry)
-        if self.prev_dist_to_goal is None:
-            self.prev_dist_to_goal = dist_to_goal
+        rx = self.pose[0] - self.titik_awal[0]
+        ry = self.pose[1] - self.titik_awal[1]
+        jarak = math.hypot(self.target[0] - rx, self.target[1] - ry)
+        if self.jarak_sebelumnya is None:
+            self.jarak_sebelumnya = jarak
 
-        done = False
-        status = ''
-
-        if self.min_front_dist < 0.20:
+        selesai = False
+        ket = ''
+        if self.jarak_depan < 0.20:
             reward = -100.0
-            done = True
-            status = 'TABRAKAN'
-        elif dist_to_goal < 0.20:
+            selesai = True
+            ket = 'NABRAK'
+        elif jarak < 0.20:
             reward = 150.0
-            done = True
-            status = 'GOAL TERCAPAI'
-        elif self.step_count >= 200:
+            selesai = True
+            ket = 'SAMPAI'
+        elif self.step >= 200:
             reward = -20.0
-            done = True
-            status = 'TIMEOUT'
+            selesai = True
+            ket = 'TIMEOUT'
         else:
-            reward = (self.prev_dist_to_goal - dist_to_goal) * 15.0 - 0.2
+            reward = (self.jarak_sebelumnya - jarak) * 15.0 - 0.2
 
-        self.prev_dist_to_goal = dist_to_goal
+        self.jarak_sebelumnya = jarak
         self.total_reward += reward
-        self.step_count += 1
+        self.step += 1
 
         if self.mode == 'train':
-            q_vals = self.get_q_values(state)
-            next_max_q = 0.0 if done else max(self.get_q_values(next_state))
-            q_vals[action] += self.alpha * (reward + self.gamma * next_max_q - q_vals[action])
+            q = self.ambil_q(state)
+            max_next = 0.0 if selesai else max(self.ambil_q(next_state))
+            q[idx_aksi] += self.alpha * (reward + self.gamma * max_next - q[idx_aksi])
 
-        if done:
+        if selesai:
             self.get_logger().info(
-                f'Episode {self.episode}/{self.max_episodes} [{status}] | '
-                f'Step: {self.step_count} | Reward: {self.total_reward:.1f} | '
-                f'Epsilon: {self.epsilon:.2f}'
+                f'Ep {self.ep}/{self.max_ep} ({ket}) | step={self.step} | reward={self.total_reward:.1f} | eps={self.epsilon:.2f}'
             )
             if self.mode == 'train':
-                self.save_q_table()
+                with open(self.file_q, 'w') as f:
+                    json.dump(self.q_table, f, indent=2)
                 self.epsilon = max(0.05, self.epsilon * 0.92)
 
-            self.episode += 1
-            self.step_count = 0
+            self.ep += 1
+            self.step = 0
             self.total_reward = 0.0
-            self.prev_dist_to_goal = None
-            self.reset_episode()
+            self.jarak_sebelumnya = None
+            self.reset_posisi()
 
 
 def main():
     rclpy.init()
-    node = TurtleBot3QLearning()
+    node = QLearningRobot()
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:
         pass
     finally:
-        node.send_vel(0.0, 0.0)
+        node.kirim_kecepatan(0.0, 0.0)
         node.destroy_node()
         rclpy.shutdown()
 
