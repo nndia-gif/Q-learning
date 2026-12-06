@@ -101,7 +101,7 @@ Hapus file *Q-Table* lama jika ingin melatih dari nol, lalu jalankan proses *tra
 ```
 rm -f ~/q_table_tb3.json
 source /opt/ros/jazzy/setup.bash
-python3 ~/turtlebot3_ws/src/qlearning_tb3.py --ros-args -p mode:=train -p episodes:=30 -p goal_x:=1.2 -p goal_y:=0.0
+python3 ~/turtlebot3_ws/src/qlearning.py --ros-args -p mode:=train -p episodes:=30 -p goal_x:=1.2 -p goal_y:=0.0
 
 ```
 
@@ -113,7 +113,7 @@ Setelah *training* selesai, uji performa navigasi robot menggunakan *Q-Table* ya
 
 ```
 source /opt/ros/jazzy/setup.bash
-python3 ~/turtlebot3_ws/src/qlearning_tb3.py --ros-args -p mode:=test -p episodes:=5 -p goal_x:=1.2 -p goal_y:=0.0
+python3 ~/turtlebot3_ws/src/qlearning.py --ros-args -p mode:=test -p episodes:=5 -p goal_x:=1.2 -p goal_y:=0.0
 
 ```
 
@@ -122,7 +122,7 @@ python3 ~/turtlebot3_ws/src/qlearning_tb3.py --ros-args -p mode:=test -p episode
 Untuk menampilkan tabel nilai $Q(s, a)$ hasil pembelajaran di terminal:
 
 ```
-cat ~/q_table_tb3.json
+cat ~/q_table.json
 
 ```
 
