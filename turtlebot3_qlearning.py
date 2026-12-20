@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+#LURUS melewati 2 pilar 
 import json
 import math
 import os
