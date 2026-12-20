@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+#Lurus, Samping, Zig-zag, S-curve
 import json, math, os, random, subprocess, time
 import rclpy
 from rclpy.node import Node
