@@ -20,6 +20,7 @@ TRAIN_POOL = [
     ((-0.55, -0.55, 0.0), (-0.55, 1.50)),
     ((-0.55, 0.55, 0.0), (-0.55, -1.50)),
 ]
+# (MAJU, KIRI, KANAN sebesar 0,22 m/s, ±1.10 rad/s)
 AKSI = [(0.22, 0.0), (0.04, 1.10), (0.04, -1.10)]  # maju, kiri, kanan
 
 def to_local(wx, wy, sx, sy, syaw):
@@ -52,8 +53,11 @@ class QLearningTB3(Node):
         q_ov = self.get_parameter('q_file').value
 
         self.is_train = (self.mode == 'train')
-        self.eps = 0.50 if self.is_train else 0.0
+        # eps/eksplorasi sebesar 0,5 (train)/ 0.0 (test), turun ke 0.05
+        self.eps = 0.50 if self.is_train else 0.0 
+        # alpha (kecepatan belajar) sebesar 0.25 (train) / 0.0 (test)
         self.alpha = 0.25 if self.is_train else 0.0
+        # gamma = 0.85, batas sensor state: samping 0.34 m, depan 0.45 m
         self.gamma, self.t_side, self.t_front = 0.85, 0.34, 0.45
 
         self.f_q = os.path.expanduser('~/q_table_tb3_v7.json')
@@ -66,6 +70,7 @@ class QLearningTB3(Node):
         self.dk = self.dd = self.dkn = self.dmin = self.dmin_360 = self.wp_min360 = 10.0
         self.ang_360 = self.wp_ang360 = 0
         self.best_d, self.stuck_n, self.esc_n, self.esc_a = 1e9, 0, 0, 0
+        # batas langkh (timeout)=200 (train) / 500 (test)
         self.ep, self.step, self.rew, self.max_step = 1, 0, 0.0, (200 if self.is_train else 500)
         self.rem_ticks, self.tunggu, self.scan_n, self.odom_n, self.t_reset = 2, False, 0, 0, 0.0
         self.done, self.rviz_ov = False, False
@@ -75,6 +80,7 @@ class QLearningTB3(Node):
         self.create_subscription(LaserScan, '/scan', self.cb_scan, qos_profile_sensor_data)
         self.create_subscription(PoseStamped, '/goal_pose', self.cb_goal, 10)
         self.pub = self.create_publisher(TwistStamped, '/cmd_vel', 10)
+        # tick (detak kontrol) = 0.18 detik sekali
         self.create_timer(0.18, self.loop)
         self.get_logger().info(f'Aktif | mode={self.mode} | scenario={self.scenario} | file={os.path.basename(load_f)} | states={len(self.q)} | wp={len(self.wps)}')
 
@@ -83,6 +89,7 @@ class QLearningTB3(Node):
             self.spawn, goal = TRAIN_POOL[(ep_num - 1) % len(TRAIN_POOL)]
             self.wps = [to_local(*goal, *self.spawn)]
         else:
+        # reset pose awal (-2.0, -0.55, 0.0) & rem_ticks = 2
             self.spawn = (-2.0, -0.55, 0.0)
             self.wps = [to_local(*g, *self.spawn) for g in SCENARIOS.get(self.scenario, SCENARIOS['lurus3'])]
         self.wi, self.target, self.rviz_ov = 0, self.wps[0], False
@@ -103,6 +110,7 @@ class QLearningTB3(Node):
             return
         n = len(msg.ranges)
         kiri, depan, kanan = [], [], []
+        # sektor LiDAR -75 sd +75 (blind spot -20...+20)
         for deg in range(-75, 76):
             r = msg.ranges[int((math.radians(deg) - msg.angle_min) / msg.angle_increment) % n]
             if msg.range_min < r < msg.range_max:
@@ -141,6 +149,7 @@ class QLearningTB3(Node):
         rx, ry, rt = self.local_pose()
         goal_ang = math.atan2(self.target[1] - ry, self.target[0] - rx)
         diff = math.atan2(math.sin(goal_ang - rt), math.cos(goal_ang - rt))
+        # batas arah target (ar) = ±0.25 rad (sekitar 14°)
         arah = 0 if diff > 0.25 else (2 if diff < -0.25 else 1)
         return (*self.lidar, arah), abs(diff), diff
 
@@ -185,7 +194,9 @@ class QLearningTB3(Node):
             if simpan:
                 save_json(self.f_best, self.q)
                 self.get_logger().info(f'  -> Snapshot terbaik disimpan ke {os.path.basename(self.f_best)}')
+        # turun ke 0.05 dari mode train sebesar 0.5 dan mode train 0.0
         self.eps = max(0.05, self.eps * 0.95)
+        # menjadi 0.08 kecepatan belajar
         self.alpha = max(0.08, self.alpha * 0.985)
 
     def print_summary(self):
@@ -234,6 +245,7 @@ class QLearningTB3(Node):
         if self.prev is not None:
             ps, pa, pj, pjmin, pang, pdiff, pdd, pdk, pdkn = self.prev
             selesai, menang, ket = False, 0, ''
+            # reward (sampai = +120, nabrak = -60, timeout = -40)
             if self.dmin < 0.20:
                 r, selesai, ket = -60.0, True, f'NABRAK (WP {self.wi+1}/{len(self.wps)})'
             elif jarak < (0.18 if self.wi + 1 < len(self.wps) else 0.28):
@@ -250,8 +262,11 @@ class QLearningTB3(Node):
                     self.wp_min360, self.wp_ang360 = 10.0, 0
                     return
                 r, selesai, menang, ket = 120.0, True, 1, 'SAMPAI'
+            # timeout = -40
             elif self.step >= self.max_step:
                 r, selesai, ket = -40.0, True, f'TIMEOUT (WP {self.wi+1}/{len(self.wps)} pos=({rx:.2f},{ry:.2f}) yaw={math.degrees(ryaw):.0f} d=({self.dk:.2f},{self.dd:.2f},{self.dkn:.2f}) d360={self.dmin_360:.2f}@{self.ang_360} st={state})'
+            # reward per langkah : +50 x Δjarak - 0.25
+            # depan tertutup -4/+3/-1, heading ×6.0 (penalti -1.0), dekat halangan < 0.35 (±1.5)
             else:
                 r = (pj - jarak) * 50.0 - 0.25
                 if pdd < self.t_front:
@@ -302,12 +317,14 @@ class QLearningTB3(Node):
                 self.stuck_n += 1
 
         ak, ad, akn, lg, ar = state
+        # safety shield samping < 0.3 m, depan < 0.36 m
         if self.dk < 0.30 or self.dkn < 0.30 or self.dd < 0.36:
             self.esc_n = 0
             a = 1 if self.dk >= self.dkn else 2
         elif not self.is_train and self.esc_n > 0:
             a = self.esc_a
             self.esc_n -= 1
+        # stagnan < 0.05 m selama 20 tick, maju 7+1 tick. jika depan >= 0.5 m (selain itu belok 3+1 tick)
         elif not self.is_train and self.stuck_n >= 20:
             self.stuck_n = 0
             if self.dd >= 0.50:
