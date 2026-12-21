@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-#Lurus, Samping, Zig-zag, S-curve
 import json, math, os, random, subprocess, time
 import rclpy
 from rclpy.node import Node
@@ -237,12 +236,17 @@ class QLearningTB3(Node):
             selesai, menang, ket = False, 0, ''
             if self.dmin < 0.20:
                 r, selesai, ket = -60.0, True, f'NABRAK (WP {self.wi+1}/{len(self.wps)})'
-            elif jarak < 0.28:
+            elif jarak < (0.18 if self.wi + 1 < len(self.wps) else 0.28):
                 if self.wi + 1 < len(self.wps):
                     self.wi += 1
                     self.target, self.prev = self.wps[self.wi], None
                     self.best_d, self.stuck_n, self.esc_n, self.esc_a = 1e9, 0, 0, 0
-                    self.get_logger().info(f'  -> WP {self.wi}/{len(self.wps)} tercapai! min360={self.wp_min360:.2f}@{self.wp_ang360} | Lanjut ({self.target[0]:.2f}, {self.target[1]:.2f})')
+                    self.get_logger().info(
+                        f'  -> WP {self.wi}/{len(self.wps)} tercapai! '
+                        f'pos=({rx:.2f},{ry:.2f}) d={jarak:.2f} '
+                        f'min360={self.wp_min360:.2f}@{self.wp_ang360} | '
+                        f'Lanjut ({self.target[0]:.2f}, {self.target[1]:.2f})'
+                    )
                     self.wp_min360, self.wp_ang360 = 10.0, 0
                     return
                 r, selesai, menang, ket = 120.0, True, 1, 'SAMPAI'
@@ -270,7 +274,12 @@ class QLearningTB3(Node):
                     mq[ma] += self.alpha * (r + self.gamma * (0.0 if selesai else max(self.qrow(mns))) - mq[ma])
 
             if selesai:
-                self.get_logger().info(f'Ep {self.ep}/{self.max_ep} ({ket}) | step={self.step} | reward={self.rew:.1f} | min360={self.wp_min360:.2f}@{self.wp_ang360} | eps={self.eps:.2f} | alpha={self.alpha:.2f}')
+                self.get_logger().info(
+                    f'Ep {self.ep}/{self.max_ep} ({ket}) | pos=({rx:.2f},{ry:.2f}) | '
+                    f'step={self.step} | reward={self.rew:.1f} | '
+                    f'min360={self.wp_min360:.2f}@{self.wp_ang360} | '
+                    f'eps={self.eps:.2f} | alpha={self.alpha:.2f}'
+                )
                 if self.rviz_ov:
                     self.cmd(0.0, 0.0)
                     self.rviz_ov, self.prev = False, None
